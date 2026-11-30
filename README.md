@@ -58,6 +58,7 @@ stateDiagram-v2
 
 | Last updated | Title                                                                                                                           | Author(s) alias                          | Category |
 |--------------|---------------------------------------------------------------------------------------------------------------------------------|------------------------------------------|----------|
+|   2026-11-30 | [Package Undeclared Test Outputs in a Separate Spawn](designs/2026-11-30-undeclared-outputs-spawn.md) | [@katre](https://github.com/katre) | Testing |
 |   2026-11-23 | [Persistent Test Runners](designs/2026-11-23-persistent-test-runners.md) | [@katre](https://github.com/katre) | Testing |
 |   2026-07-20 | [Artifact Aliasing](designs/2026-07-20-artifact-alias.md) | [@thesayyn](https://github.com/thesayyn) | Actions |
 |   2026-07-21 | [Sandbox Protocol](designs/2026-07-21-sandbox-protocol.md) | [@thesayyn](https://github.com/thesayyn) | Sandboxing |

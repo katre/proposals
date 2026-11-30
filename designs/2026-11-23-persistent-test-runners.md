@@ -250,8 +250,6 @@ In scope:
   test cannot run persistently.
 - The split of per-test duties between Bazel and the runner, including `test.log`, `test.xml`
   and `--test_output=streamed`.
-- Moving undeclared-output packaging out of `test-setup.sh` and `tw.exe` into a separate spawn
-  that Bazel runs in both modes, behind `--incompatible_test_undeclared_outputs_spawn`.
 - Crash handling, flaky retries, caching, and timeouts. The timeout behavior is an open
   question, which will be decided before this proposal is accepted.
 - The new `WorkRequest.environment` field.
@@ -291,6 +289,10 @@ Non-goals:
 - **Changes to the single-shot contract.** Single-shot runs keep the Test Encyclopedia contract.
   Tests that do not adopt the provider see no change, and tests that do adopt it see the same
   contract whenever they run single-shot.
+- **Undeclared-output packaging.** Persistent mode requires moving packaging out of
+  `test-setup.sh` and `tw.exe` into a separate spawn. That change is a separate proposal,
+  [Package Undeclared Test Outputs in a Separate Spawn](2026-11-30-undeclared-outputs-spawn.md),
+  which lands first (see [Undeclared outputs](#undeclared-outputs)).
 - **Isolation between tests beyond what the runner provides.** Bazel cannot reset state inside a
   runner process. Isolation is the runner's responsibility, and a state leak between tests is a
   bug in the runner. Bazel reports worker reuse but does not detect leaks (see
@@ -572,7 +574,7 @@ Persistent mode is off by default. A test runs persistently only if all of these
 3. the worker allow and deny lists permit its `worker_key_mnemonic`;
 4. the `TestRunner` strategy list selects `worker` for the spawn, for example
    `--strategy=TestRunner=worker,local`;
-5. These conditions force single-shot: `--incompatible_test_undeclared_outputs_spawn` unset,
+5. conditions that force single-shot: `--incompatible_test_undeclared_outputs_spawn` unset,
    coverage, `--run_under`, Windows host OS, or a test tagged `requires-network` under
    `--experimental_worker_sandbox_hardening`.
 
@@ -949,118 +951,34 @@ Other log designs are in [Logs and outputs](#logs-and-outputs).
 
 ## Undeclared outputs
 
-Today the wrapper packages undeclared outputs after the test exits. It writes `MANIFEST`, with one
-line per file giving its path, size and MIME type. It concatenates the `*.part` and `*.pb` files in
-the annotations directory into `ANNOTATIONS` and `ANNOTATIONS.pb`. Under
-`--zip_undeclared_test_outputs` it zips the directory into `outputs.zip` and deletes the
-originals. `test-setup.sh` and `tw.exe` each have their own copy of this code, and the copies
-differ: a zip failure fails the test in both, a manifest or annotations failure fails it only in
-`tw.exe`, and `tw.exe` writes `MANIFEST` only under `--zip_undeclared_test_outputs`.
+Today the wrapper packages undeclared outputs after the test exits: it writes `MANIFEST`,
+concatenates annotations and, under `--zip_undeclared_test_outputs`, zips the outputs. In
+persistent mode the wrapper does not run, so this proposal depends on
+[Package Undeclared Test Outputs in a Separate Spawn](2026-11-30-undeclared-outputs-spawn.md).
+That proposal moves packaging out of `test-setup.sh` and `tw.exe` into a separate spawn, the
+*undeclared-outputs spawn*, which Bazel runs after each attempt in both modes, behind
+`--incompatible_test_undeclared_outputs_spawn`. It lands before this proposal, and does not
+depend on it.
 
-This proposal moves packaging out of both wrappers into a separate spawn, the *undeclared-outputs
-spawn*, which the test strategy runs in both modes. It is modeled on the test.xml spawn.
-
-**Incompatible flag.** The change is behind `--incompatible_test_undeclared_outputs_spawn`,
-because it moves files that existing tests can see (see
-[Changes for existing builds](#changes-for-existing-builds)):
-
-- With the flag off, the paths, the packaging in the wrappers and the cache keys are as today, and
-  Bazel runs no undeclared-outputs spawn. Persistent mode needs the spawn, because the wrapper does
-  not run, so every test runs single-shot, and the INFO message names the flag as the reason (see
-  [Enabling persistent mode](#enabling-persistent-mode)).
-- With the flag on, Bazel uses the paths below, runs the spawn after every attempt, and sets
-  `INCOMPATIBLE_TEST_UNDECLARED_OUTPUTS_SPAWN=1` in the single-shot environment. The wrappers skip
-  packaging when it is set.
-- The flag changes the test action's outputs, so it is a build option, and changing it discards
-  the analysis cache.
-- The flag follows Bazel's usual incompatible-change process. When it is removed, the packaging
-  code and `INCOMPATIBLE_TEST_UNDECLARED_OUTPUTS_SPAWN` are removed from both wrappers.
-
-The spawn:
-
-- **Tool.** A script in `tools/test` on Unix, taken from the `test-setup.sh` code, and a binary on
-  Windows, taken from the `tw.exe` code, as `xml.exe` is. Test rules get a new implicit attribute
-  for it, and `TestActionBuilder` picks the tool for the execution platform, as it picks
-  the test.xml generator today (`$xml_generator_script`, which is `generate-xml.sh`, or
-  `$xml_writer`, which is `xml.exe`).
-- **Paths.** The test spawn writes its raw files to directories that hold none of the packaged
-  files, so that the undeclared-outputs spawn never writes inside its own inputs:
-  - Annotations go to a new `test.outputs_annotations` directory, and
-    `TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR` names it. Today that variable names
-    `test.outputs_manifest`, which also holds `MANIFEST` and `ANNOTATIONS`.
-  - Without `--zip_undeclared_test_outputs`, undeclared outputs go to `test.outputs`, as today.
-  - Under `--zip_undeclared_test_outputs`, they go to a new `test.outputs_raw` directory, and
-    `TEST_UNDECLARED_OUTPUTS_DIR` names it. Today they go to `test.outputs`, which also holds
-    `outputs.zip`.
-
-  The test action declares the raw directories as tree artifacts, and the test spawn lists them
-  as outputs. Tests that use the variables see the new paths. Tests that build the paths
-  themselves from `test.outputs_manifest` or `test.outputs` break under the cases above.
-- **Inputs.** The raw directories. Bazel passes their metadata from the output metadata store with
-  `withOutputsAsInputs`, as it does for the coverage post-processing spawn. A spawn that runs
-  locally fetches the files it needs, so the spawn works under `--remote_download_minimal` and
-  `--remote_download_toplevel`. A spawn that runs remotely reads them from the remote cache.
-- **Outputs.** `MANIFEST`, `ANNOTATIONS`, `ANNOTATIONS.pb`, and `outputs.zip` under
-  `--zip_undeclared_test_outputs`, at the same paths as today. The spawn writes them in place:
-  Bazel moves and deletes nothing. `MANIFEST` is written with or without zipping, on every
-  platform.
-- **When.** After each attempt's test spawn, next to the test.xml spawn. Bazel skips it when both
-  raw directories are empty. The wrapper also writes nothing for empty directories.
-- **Execution.** The spawn uses the test action's execution info, the `TestRunner` mnemonic and
-  fixed resources, as the test.xml spawn does, so the same strategy runs it as the test spawn.
-  Bazel removes the worker execution requirements from its execution info, as for the other
-  helper spawns (see [Enabling persistent mode](#enabling-persistent-mode)).
-- **Raw files.** The raw directories are outputs of the test action, so they stay in
-  `bazel-testlogs` and in the action cache and remote cache. Deleting them would make the cached
-  action's outputs disagree with the disk. Under `--zip_undeclared_test_outputs`, this means
-  `test.outputs_raw` sits next to `test.outputs/outputs.zip`. The BEP reports the same files as
-  today, and does not report `test.outputs_raw` or `test.outputs_annotations`.
-- **Failure.** If the tool fails to write any packaged file, the attempt fails with the tool's
-  error, on every platform.
-- **`bazel run`.** There is no test spawn under `bazel run`, so nothing is packaged, as today.
-- **Environment.** The single-shot test environment keeps `TEST_UNDECLARED_OUTPUTS_MANIFEST`,
-  `_ZIP` and `_ANNOTATIONS`, because existing tests might read them, even though the wrapper no
-  longer uses them. The persistent request env leaves them out (see [Environment](#environment)).
-
-**Why every test, in both modes.** Bazel builds the test spawn before it knows which strategy
-runs it, so the spawn's outputs cannot depend on the mode, just as its command line cannot (see
-[Alternatives considered](#alternatives-considered)). If the wrapper packaged in single-shot mode
-and the spawn packaged in persistent mode, the two modes would declare different outputs. They
-would then have different action keys and remote action keys, and persistent and single-shot
-runs would stop sharing cache entries (see
+The spawn runs for every test, not only persistent ones. Bazel builds the test spawn before it
+knows which strategy runs it, so the spawn's outputs cannot depend on the mode, just as its
+command line cannot. If they did, persistent and single-shot runs would have different action
+keys and remote action keys, and would stop sharing cache entries (see
 [Failures, retries and caching](#failures-retries-and-caching) and
 [Remote spawns](#remote-spawns)).
 
-The same design also prepares for remote test workers, which a later proposal can add. A
-remote executor that runs a test spawn persistently gets the same command line and outputs as a
-single-shot run. Bazel runs the undeclared-outputs spawn after it in either case, and that spawn
-can run remotely next to the raw files. Bazel doesn't need to know which mode the executor used,
-and the executor doesn't need to package anything. If packaging depended on the mode, the
-remote-worker design would need one of those.
+For persistent test runners:
 
-Consequences:
-
-- One packaging tool per platform, used in both modes. Bazel does not need a third copy in Java,
-  and persistent and single-shot runs produce the same files.
-- Packaging time no longer counts toward the test timeout. After a timeout, Bazel still packages
-  what the test wrote. Under timeout option A (see [Timeouts](#timeouts)), a test that keeps
-  running might still be writing while the outputs are packaged.
-- Tests that write undeclared outputs or annotations run one more spawn per attempt. Locally this
-  adds one process start; the packaging work itself moves out of the test spawn, it isn't added.
-  With remote execution it adds one remote action per attempt.
-- Under `--zip_undeclared_test_outputs`, storage grows. For a test that writes N bytes of
-  undeclared outputs, the local output tree and the remote cache hold N bytes plus the zip,
-  instead of only the zip. Without the flag, storage is unchanged.
-- Both spawns use the same strategy, so they normally run in the same place. With a remote cache
-  and local execution, the raw files are also uploaded. If the two spawns run on different
-  machines, the raw files are transferred between them. For example, the remote executor sends
-  the spawns to different machines, or the test spawn is a remote cache hit and the
-  undeclared-outputs spawn runs locally under Build without the Bytes.
-- Turning on `--incompatible_test_undeclared_outputs_spawn` changes every test's cache key once,
-  because the test spawn's environment and outputs change.
-
-This change does not depend on the rest of this proposal, and it lands first (see
-[Staging](#staging)). Persistent mode needs the flag on.
+- With `--incompatible_test_undeclared_outputs_spawn` off, Bazel runs no undeclared-outputs
+  spawn, so every test runs single-shot, and the INFO message names the flag as the reason (see
+  [Enabling persistent mode](#enabling-persistent-mode)).
+- The spawn uses the test action's execution info, with the worker execution requirements
+  removed, as for the other helper spawns (see
+  [Enabling persistent mode](#enabling-persistent-mode)).
+- The persistent request env leaves out `TEST_UNDECLARED_OUTPUTS_MANIFEST`, `_ZIP` and
+  `_ANNOTATIONS`, which the single-shot env keeps (see [Environment](#environment)).
+- Under timeout option A (see [Timeouts](#timeouts)), a test that keeps running after its timeout
+  might still be writing while its outputs are packaged.
 
 ## Sandboxing and isolation
 
@@ -1295,7 +1213,7 @@ A runner SHOULD:
 | Child processes that a runner starts are not visible to Bazel's scheduler, which counts only the resources the test declares. | Accepted. Bazel's worker memory limits count the worker's whole process tree. A runner that keeps a pool of child processes is responsible for sizing it. | Runner |
 | Under hardened sandboxing, the limits set by `--experimental_sandbox_limits` apply to the worker's cgroup, so they cover the runner's own state as well as the current test. | Accepted. A singleplex worker runs one test at a time, so the limit is not shared between concurrent tests. | Bazel |
 | Every request lists every input with its digest, and sandboxed workers stage inputs again for each request. | Accepted. This is the same cost build workers pay today. A runner can use the digests to keep its cached state valid. | Bazel |
-| Under `--incompatible_test_undeclared_outputs_spawn`, which every test sees: a test that builds the undeclared-outputs paths itself, from `test.outputs_manifest` or `test.outputs`, instead of reading the variables, breaks. Under `--zip_undeclared_test_outputs`, the raw files stay next to the zip, so storage and file count grow. Each attempt that writes undeclared outputs runs one more spawn. | The flag lets users migrate before it flips. To migrate, read `TEST_UNDECLARED_OUTPUTS_DIR` and `TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR`. The storage and spawn costs are accepted (see [Undeclared outputs](#undeclared-outputs)). | Bazel, test authors |
+| Under `--incompatible_test_undeclared_outputs_spawn`, which every test sees: a test that builds the undeclared-outputs paths itself breaks, and storage and spawn counts grow. | Covered by [Package Undeclared Test Outputs in a Separate Spawn](2026-11-30-undeclared-outputs-spawn.md), which this proposal depends on. | Bazel, test authors |
 | A runner that isolates tests gains less than the measured runner, and small tests might get slower. | Open question 2 (see [Open questions](#open-questions)). Rules opt in, users can turn persistent test workers off with `--experimental_persistent_test_workers`, and they can exclude a runner with `--experimental_worker_denylist`. | Runner, user |
 
 # Version 2: multiplex workers
@@ -1494,22 +1412,12 @@ Each entry gives the alternative and the reason it was rejected.
 - **Return the whole log in `WorkResponse.output`.** This is the simplest for runners. Rejected
   as the way to return test output because the whole log is held in memory, a proto message is
   limited to 2 GB, the field has to be UTF-8, and streamed output would appear only at the end.
-- **Run the undeclared-outputs spawn only in persistent mode,** and keep the wrappers packaging
-  in single-shot mode, with the code shared between the wrapper and the tool. Tests that don't
-  adopt the provider would keep today's spawns, timeout behavior and storage. But the two modes
-  would declare different outputs, which the spawn cannot do because it is built before the mode
-  is known. The two modes would also stop sharing cache entries. And a later remote-test-worker
-  design would need Bazel to learn the mode the executor used, or would need the executor to
-  package (see [Undeclared outputs](#undeclared-outputs)).
-- **Move the packaged files into place and delete the raw files after the spawn,** so that
-  `bazel-testlogs` and the cache hold only today's files. The raw files are outputs of the cached
-  test spawn, so deleting them makes the action cache disagree with the disk. Under Build without
-  the Bytes there are no local files to move or delete.
-- **Package undeclared outputs in Bazel's Java code at request end, in persistent mode only,**
-  and keep packaging in the wrappers for single-shot. This avoids an extra spawn and keeps the
-  single-shot cache keys. But it adds a third copy of the packaging code, which would have to
-  match the other two (MIME detection already differs between `test-setup.sh` and `tw.exe`), and
-  it runs on the machine that runs Bazel, after the worker has finished.
+- **Package undeclared outputs only in persistent mode,** in a spawn or in Bazel's Java code at
+  request end, and keep the wrappers packaging in single-shot mode. Rejected because the test
+  spawn is built before the mode is known, so the two modes cannot declare different outputs, and
+  they would stop sharing cache entries.
+  [Package Undeclared Test Outputs in a Separate Spawn](2026-11-30-undeclared-outputs-spawn.md)
+  describes this and its other alternatives.
 
 ## Retries and caching
 
@@ -1589,26 +1497,11 @@ Version 1:
    Files (modify): `analysis/test/TestTargetProperties.java`,
    `analysis/test/TestActionBuilder.java`, `analysis/test/TestConfiguration.java`; tests in
    `TestActionBuilderTest.java`.
-2. The undeclared-outputs spawn, behind `--incompatible_test_undeclared_outputs_spawn`, with
-   `test-setup.sh` and `tw.exe` skipping packaging when the flag is on, and the Test
-   Encyclopedia's description of undeclared outputs updated (see
-   [Undeclared outputs](#undeclared-outputs)). This is also a separate change, and it can land in
-   parallel with step 1. Persistent mode at step 6 works only with the flag on.
-   Files:
-   - Create: `tools/test/package_undeclared_outputs.sh` and
-     `tools/test/windows/package_undeclared_outputs.cc` (the packaging tool; final names are
-     settled in code review).
-   - Modify: `analysis/starlark/StarlarkRuleClassFunctions.java` (the implicit attribute),
-     `analysis/test/TestActionBuilder.java` (reads it; the new directories' tree artifacts),
-     `analysis/test/TestRunnerAction.java` (the new directories: deleted before execution,
-     declared as spawn outputs, and named in the env), `analysis/test/TestConfiguration.java`,
-     `exec/StandaloneTestStrategy.java` (the spawn, and `renameOutputs`), `tools/test/BUILD`,
-     `tools/test/BUILD.tools`, `tools/test/windows/BUILD`, `tools/test/test-setup.sh`,
-     `tools/test/windows/tw.cc`,
-     `src/test/java/com/google/devtools/build/lib/analysis/mock/BazelAnalysisMock.java`,
-     `docs/reference/test-encyclopedia.mdx`.
-   - Tests: `StandaloneTestStrategyTest.java`, `src/test/shell/integration/test_test.sh`,
-     `tools/test/windows/tw_test.cc`, `src/test/py/bazel/test_wrapper_test.py`.
+2. The undeclared-outputs spawn, behind `--incompatible_test_undeclared_outputs_spawn`, as
+   described in
+   [Package Undeclared Test Outputs in a Separate Spawn](2026-11-30-undeclared-outputs-spawn.md).
+   It is a separate proposal and change, and it can land in parallel with step 1. Persistent mode
+   at step 6 works only with the flag on.
 3. The `WorkRequest.environment` field in `worker_protocol.proto`; the JSON request readers updated
    to read `environment` and `cancel`, in Bazel's `JsonWorkerMessageProcessor` and in
    `bazel_worker_java`, with a new release of that module; and Bazel's JSON response reader
@@ -1763,18 +1656,8 @@ writing after its response.
   - A worker key from tags, `exec_properties`, `ExecutionInfo`, an execution platform or
     `--modify_execution_info` is an analysis error under
     `--incompatible_tests_disallow_worker_requirements` that names the target and the key.
-- Step 2, with the flag off and on, with and without `--zip_undeclared_test_outputs`:
-  - With the flag off, no spawn runs, and the wrappers package as today.
-  - With the flag on, the packaged files (`MANIFEST`, `ANNOTATIONS`, `ANNOTATIONS.pb` and
-    `outputs.zip`) and the outputs the BEP reports match today's Unix behavior, on Unix and on
-    Windows (`src/test/py/bazel/test_wrapper_test.py`). `bazel-testlogs` also holds the raw
-    directories.
-  - A test with no undeclared outputs or annotations runs no undeclared-outputs spawn.
-  - A failure to write any packaged file fails the attempt.
-  - Each retried attempt keeps its own packaged outputs.
-  - The spawn works under `--remote_download_minimal`, with remote execution and with a remote
-    cache.
-  - Changing the flag discards the analysis cache.
+- Step 2: see the Testing section of
+  [Package Undeclared Test Outputs in a Separate Spawn](2026-11-30-undeclared-outputs-spawn.md).
 - Step 3:
   - Both JSON request readers return `environment` and `cancel`.
   - Bazel's JSON response reader returns `wasCancelled`.
@@ -1844,9 +1727,10 @@ writing after its response.
 
 # Backward-compatibility
 
-Existing builds see two behavior changes, each behind its own incompatible flag: a new analysis
-error, and the move of undeclared-output packaging. The other items below are new options, fields
-and wrapper code that have no effect until a user sets them or a rule adopts the provider.
+Existing builds see one behavior change from this proposal, behind an incompatible flag: a new
+analysis error. They also see the move of undeclared-output packaging, from the proposal this one
+depends on. The other items below are new options, fields and wrapper code that have no effect
+until a user sets them or a rule adopts the provider.
 
 ## Changes for existing builds
 
@@ -1857,24 +1741,9 @@ and wrapper code that have no effect until a user sets them or a rule adopts the
   tool files, and the next strategy in the list runs the test. Such tests fail at analysis once
   the flag is set. To migrate, remove the keys.
 - Under `--incompatible_test_undeclared_outputs_spawn`, undeclared outputs are packaged by a
-  separate spawn instead of the wrapper, for every test (see
-  [Undeclared outputs](#undeclared-outputs)). The packaged files keep their paths, and the BEP is
-  the same as today. The effects:
-  - `TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR` names a new directory, `test.outputs_annotations`,
-    and under `--zip_undeclared_test_outputs`, `TEST_UNDECLARED_OUTPUTS_DIR` names a new
-    `test.outputs_raw`. Tests that read the variables are unaffected. Tests that build the paths
-    themselves from `test.outputs_manifest` or `test.outputs` break, because the files they write
-    there are not packaged. To migrate, read the variables.
-  - Under `--zip_undeclared_test_outputs`, the raw files stay in `bazel-testlogs` and in the
-    remote cache next to `outputs.zip`. For a test that writes N bytes of undeclared outputs, the
-    output tree and the cache hold N bytes plus the zip, instead of only the zip.
-  - Each attempt of a test that writes undeclared outputs or annotations runs one more spawn:
-    one more process locally, or one more remote action with remote execution.
-  - Packaging no longer counts toward the test timeout.
-  - Turning the flag on changes every test's cache key once.
-  - Changing the flag discards the analysis cache.
-  - On Unix, a failure to write `MANIFEST` or `ANNOTATIONS` now fails the attempt. On Windows,
-    `MANIFEST` is now written under `--nozip_undeclared_test_outputs`.
+  separate spawn instead of the wrapper, for every test. That change and its effects on existing
+  builds are described in
+  [Package Undeclared Test Outputs in a Separate Spawn](2026-11-30-undeclared-outputs-spawn.md).
 - `--experimental_worker_denylist` is new. It has no effect unless set, and when set it also
   applies to build workers. `--experimental_worker_allowlist` now also applies to test runners,
   which changes nothing until a rule adopts the provider. After that, a user who already sets the
@@ -1965,8 +1834,6 @@ read.
   the preserved temporary directory in `WorkerExecRoot`.
 - Worker-log tail in "test runner exited" messages: `ErrorMessage` with `logFile` and
   `logSizeLimit`, as `WorkerSpawnRunner` uses for build workers.
-- Undeclared-outputs spawn: `createXmlGeneratingSpawn`, and `withOutputsAsInputs` as the coverage
-  post-processing spawn uses it.
 - Lost dynamic-execution races: `WorkerSpawnRunner.finishWorkAsync`, unchanged. It runs only for
   sandboxed workers, which covers every worker under dynamic execution.
 
